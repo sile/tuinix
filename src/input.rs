@@ -1034,7 +1034,22 @@ fn create_sgr_mouse_input(button: u16, x: u16, y: u16, is_release: bool) -> Opti
     let shift = (button & 0x04) != 0;
     let drag = (button & 0x20) != 0;
 
-    let kind = if drag {
+    // The wheel is tested ahead of the motion bit. Under `?1002`, which
+    // `TerminalDriver::enable_mouse_reporting` turns on, every report carries
+    // the motion bit, the wheel included; the bit says a pointer is moving, not
+    // that the button that moved it is one of the buttons.
+    //
+    // In SGR the wheel's own code contains the very bit that reports motion
+    // (`96 = 64 | 0x20`), so the wheel is named with the bit masked off along
+    // with the modifiers. The X10 path below carries the bit differently and
+    // masks a different set for the same reason.
+    let base_button = button & !0x3C; // Remove motion(32), shift(4), alt(8), ctrl(16) bits
+
+    let kind = if base_button == 64 {
+        MouseInputKind::ScrollUp
+    } else if base_button == 65 {
+        MouseInputKind::ScrollDown
+    } else if drag {
         MouseInputKind::Drag
     } else if is_release {
         match button_code {
@@ -1044,16 +1059,11 @@ fn create_sgr_mouse_input(button: u16, x: u16, y: u16, is_release: bool) -> Opti
             _ => return None,
         }
     } else {
-        // Check for scroll events first
-        match button {
-            64 => MouseInputKind::ScrollUp,
-            65 => MouseInputKind::ScrollDown,
-            _ => match button_code {
-                0 => MouseInputKind::LeftPress,
-                1 => MouseInputKind::MiddlePress,
-                2 => MouseInputKind::RightPress,
-                _ => return None,
-            },
+        match button_code {
+            0 => MouseInputKind::LeftPress,
+            1 => MouseInputKind::MiddlePress,
+            2 => MouseInputKind::RightPress,
+            _ => return None,
         }
     };
 
@@ -1074,28 +1084,34 @@ fn create_x10_mouse_input(button_byte: u8, x: u16, y: u16) -> MouseInput {
     let alt = (button_byte & 0x08) != 0;
     let shift = (button_byte & 0x04) != 0;
 
-    let kind = match button_byte {
-        96 => MouseInputKind::ScrollUp,
-        97 => MouseInputKind::ScrollDown,
-        _ => {
-            // Remove modifier bits to get the base button code
-            let base_button = button_byte & !0x1C; // Remove shift(4), alt(8), ctrl(16) bits
+    // The wheel is `96`/`97` here, and a `?1002` terminal adds a motion bit on
+    // top of that, taking a notch to `0xE0`/`0xE1`. Masking the modifiers and
+    // that bit leaves `96`/`97` -- the `0x20` inside the wheel's code stays,
+    // and the result is not the `64`/`65` of the other encoding.
+    //
+    // The wheel is tested ahead of the drag code, which is where this encoding
+    // puts `64` and which the wheel's `0x60` would otherwise reach.
+    let wheel_byte = button_byte & !0x9C; // Remove motion(128), shift(4), alt(8), ctrl(16) bits
 
-            match base_button {
-                32 => MouseInputKind::LeftPress,   // 0x20
-                33 => MouseInputKind::MiddlePress, // 0x21
-                34 => MouseInputKind::RightPress,  // 0x22
-                35 => MouseInputKind::LeftRelease, // 0x23
-                64 => MouseInputKind::Drag,        // 0x40
-                _ => {
-                    // Fallback: check bottom 2 bits for button type
-                    match button_byte & 0x03 {
-                        0 => MouseInputKind::LeftPress,
-                        1 => MouseInputKind::MiddlePress,
-                        2 => MouseInputKind::RightPress,
-                        3 => MouseInputKind::LeftRelease,
-                        _ => MouseInputKind::LeftPress,
-                    }
+    let kind = if wheel_byte == 96 {
+        MouseInputKind::ScrollUp
+    } else if wheel_byte == 97 {
+        MouseInputKind::ScrollDown
+    } else {
+        match button_byte & !0x1C {
+            32 => MouseInputKind::LeftPress,   // 0x20
+            33 => MouseInputKind::MiddlePress, // 0x21
+            34 => MouseInputKind::RightPress,  // 0x22
+            35 => MouseInputKind::LeftRelease, // 0x23
+            64 => MouseInputKind::Drag,        // 0x40
+            _ => {
+                // Fallback: check bottom 2 bits for button type
+                match button_byte & 0x03 {
+                    0 => MouseInputKind::LeftPress,
+                    1 => MouseInputKind::MiddlePress,
+                    2 => MouseInputKind::RightPress,
+                    3 => MouseInputKind::LeftRelease,
+                    _ => MouseInputKind::LeftPress,
                 }
             }
         }
@@ -2778,6 +2794,75 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_mouse_scroll_events_with_motion_bit() {
+        // What a `?1002` terminal sends for a notch: the wheel codes with the
+        // motion bit on top, `96 = 64 | 0x20` and `97 = 65 | 0x20`.
+
+        // SGR mode scroll up: ESC [ < 96 ; 10 ; 5 M
+        let input = b"\x1b[<96;10;5M";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::ScrollUp,
+                position: Position { row: 4, col: 9 },
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }))
+        );
+        assert_eq!(result.1, input.len());
+
+        // SGR mode scroll down: ESC [ < 97 ; 10 ; 5 M
+        let input = b"\x1b[<97;10;5M";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::ScrollDown,
+                position: Position { row: 4, col: 9 },
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }))
+        );
+
+        // Modifiers ride on top of the wheel code and the motion bit. Ctrl
+        // plus motion is `96 | 0x10 = 112`.
+        let input = b"\x1b[<112;10;5M";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::ScrollUp,
+                position: Position { row: 4, col: 9 },
+                ctrl: true,
+                alt: false,
+                shift: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_parse_mouse_motion_without_button_is_drag() {
+        // `?1003` reports a move with no button held as button code `3` plus the
+        // motion bit: `32 | 3 = 35`. It carries no wheel code, so it is still a
+        // drag and must stay one.
+        let input = b"\x1b[<35;10;5M";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::Drag,
+                position: Position { row: 4, col: 9 },
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }))
+        );
+    }
+
+    #[test]
     fn test_parse_mouse_sgr_mode_button_press() {
         // SGR mode left button press: ESC [ < 0 ; 10 ; 5 M
         let input = b"\x1b[<0;10;5M";
@@ -3089,6 +3174,55 @@ mod tests {
             result.0,
             Some(Input::Mouse(MouseInput {
                 kind: MouseInputKind::ScrollDown,
+                position: Position { row: 5, col: 10 },
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_parse_mouse_x10_x11_mode_scroll_with_motion_bit() {
+        // A `?1002` terminal adds the motion bit to the wheel here too, and in
+        // this encoding that is `0x80` on top of `0x60`/`0x61` rather than a
+        // bit the wheel did not already carry.
+
+        // X10/X11 mode scroll up: button = 96 | 0x80 = 224 (0xE0)
+        let input = b"\x1b[M\xe0\x2b\x26";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::ScrollUp,
+                position: Position { row: 5, col: 10 },
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }))
+        );
+
+        // X10/X11 mode scroll down: button = 97 | 0x80 = 225 (0xE1)
+        let input = b"\x1b[M\xe1\x2b\x26";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::ScrollDown,
+                position: Position { row: 5, col: 10 },
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }))
+        );
+
+        // The motion bit on an ordinary move is a drag: 32 | 32 = 64 (0x40).
+        let input = b"\x1b[M@\x2b\x26";
+        let result = parse_input(input);
+        assert_eq!(
+            result.0,
+            Some(Input::Mouse(MouseInput {
+                kind: MouseInputKind::Drag,
                 position: Position { row: 5, col: 10 },
                 ctrl: false,
                 alt: false,
