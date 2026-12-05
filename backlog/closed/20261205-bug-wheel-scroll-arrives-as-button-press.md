@@ -102,5 +102,23 @@ motion still sends those, and gain the motion-bit cases beside them.
 
 ## Outcome
 
-<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
-this file. -->
+Fixed in `181a792`, merged as #50. The wheel is now tested before the motion
+bit in both decoders, and each encoding names the wheel with the mask its own
+codes need.
+
+The `0x40` difference the Notes called out did not become a shared expression.
+SGR keeps `0x20` inside the wheel's code (`96 = 64 | 0x20`) and masks it off
+with the modifiers; X10 carries motion as a separate `0x80` on top of
+`0x60`/`0x61` and masks that instead. Two masks, one rule.
+
+The first attempt masked SGR with `!0x1C`, on the assumption that `0x20` was a
+flag rather than part of the code. It left `96` as `96` and changed nothing.
+The arithmetic (`96 & !0x1C == 96`) is what caught it; the failing test said
+only `Drag`.
+
+`test_parse_mouse_scroll_events` kept its `64`/`65` cases, since a terminal
+never asked for motion still sends those, and gained the motion-bit cases as
+`test_parse_mouse_scroll_events_with_motion_bit` and
+`test_parse_mouse_x10_x11_mode_scroll_with_motion_bit`. Two further tests pin
+what must not change: `35` in SGR and `0x40` in X10 stay `Drag`, so a `?1003`
+move and an ordinary drag are not swept up by the wheel test.
