@@ -8,7 +8,7 @@ wheel notch is decoded as `MouseInputKind::Drag` in SGR mode and as
 unreachable there. The smallest input that shows it is
 `ESC [ < 96 ; 10 ; 5 M`, which decodes as `Drag` rather than `ScrollUp`.
 
-Reported as [20261205-feedback-112654](20261205-feedback-112654.md): an
+Reported as [20261205-feedback-112654](../closed/20261205-feedback-112654.md): an
 application bound the wheel to scrolling and got nothing, because there was no
 wheel input to bind.
 
